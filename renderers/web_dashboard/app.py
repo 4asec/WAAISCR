@@ -95,7 +95,17 @@ async def handle_incoming_message_task(data: Dict[str, Any]) -> None:
             return
 
         # 4. Process link or free-form text via Link Curator Service
-        has_curated, reply = await curator_service.process_incoming_text(text)
+        wa_preview = data.get("wa_preview")
+        if isinstance(wa_preview, dict):
+            title_len = len(str(wa_preview.get("title") or "").strip())
+            desc_len = len(str(wa_preview.get("description") or "").strip())
+            has_canonical = bool(str(wa_preview.get("canonicalUrl") or "").strip())
+            logger.info(
+                f"wa_preview present: title_len={title_len}, desc_len={desc_len}, has_canonical={has_canonical}"
+            )
+        else:
+            logger.info("wa_preview: absent")
+        has_curated, reply = await curator_service.process_incoming_text(text, wa_preview=wa_preview)
 
         # 5. Send result
         await wa_adapter.send_message(to=target_reply_jid, text=reply)

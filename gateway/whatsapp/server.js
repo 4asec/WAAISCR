@@ -183,11 +183,23 @@ async function startWhatsApp() {
             const messageContent = msg.message;
             if (!messageContent) continue;
 
+            const extMsg = messageContent.extendedTextMessage;
             const text = messageContent.conversation ||
-                messageContent.extendedTextMessage?.text ||
+                extMsg?.text ||
                 messageContent.imageMessage?.caption ||
                 messageContent.videoMessage?.caption ||
                 '';
+
+            // Capture WhatsApp link preview metadata as fallback for blocked platforms (e.g. Instagram)
+            let waPreview = null;
+            if (extMsg && (extMsg.title || extMsg.description || extMsg.canonicalUrl || extMsg.matchedText)) {
+                waPreview = {
+                    title: extMsg.title || '',
+                    description: extMsg.description || '',
+                    canonicalUrl: extMsg.canonicalUrl || extMsg.matchedText || ''
+                };
+                console.log(`[Gateway] wa_preview captured (title_len=${waPreview.title.length}, desc_len=${waPreview.description.length}, has_canonical=${Boolean(waPreview.canonicalUrl)})`);
+            }
 
             const payload = {
                 message_id: msg.key.id,
@@ -197,6 +209,7 @@ async function startWhatsApp() {
                 is_group: isGroup,
                 timestamp: msg.messageTimestamp,
                 text: text,
+                wa_preview: waPreview,
                 key: msg.key,
                 raw: msg
             };

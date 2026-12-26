@@ -1,22 +1,149 @@
+import asyncio
+import html
+import json
 import re
-from typing import Optional
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+from bs4 import BeautifulSoup
 import httpx
 import instaloader
 from fetchers.base import BaseFetcher, FetchResult
 from fetchers.normalizer import URLNormalizer
+from core.config import PROJECT_ROOT
 from core.logger import get_logger
 
 logger = get_logger("social_media_fetcher")
 
-# Regex patterns for shortcodes and IDs
-INSTA_SHORTCODE_REGEX = re.compile(r'/(?:p|reel|tv)/([A-Za-z0-9_-]+)', re.IGNORECASE)
+# Regex patterns for shortcodes and IDs (supports /p/, /reel/, /reels/, /tv/)
+INSTA_SHORTCODE_REGEX = re.compile(r'/(?:p|reels?|tv)/([A-Za-z0-9_-]+)', re.IGNORECASE)
 TWITTER_STATUS_REGEX = re.compile(r'/status/(\d+)', re.IGNORECASE)
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+}
+
+
+def parse_instagram_embed_html(page_html: str) -> Tuple[str, str]:
+    """Extract (caption, author) from Instagram /embed/captioned/ HTML without login."""
+    if not page_html:
+        return "", ""
+
+    soup = BeautifulSoup(page_html, "html.parser")
+    author = ""
+    caption = ""
+
+    # 1. Try explicit username header in embed card
+    user_el = soup.select_one(".UsernameText, a.Username")
+    if user_el:
+        author = user_el.get_text(" ", strip=True)
+
+    # 2. Try .Caption container (remove username prefix and "View all comments" noise)
+    cap_el = soup.select_one(".Caption")
+    if cap_el:
+        cap_clone = BeautifulSoup(str(cap_el), "html.parser")
+        for noise in cap_clone.select(".CaptionComments, .CaptionUsername"):
+            if not author and "CaptionUsername" in (noise.get("class") or []):
+                author = noise.get_text(" ", strip=True)
+            noise.decompose()
+        caption = cap_clone.get_text(" ", strip=True)
+
+    # 3. Try escaped JSON payload caption inside inline scripts
+    if len(caption) < 10:
+        cap_match = re.search(r'\\?"caption\\?":\s*\{\s*\\?"text\\?":\s*\\?"(.*?)\\?"', page_html)
+        if cap_match:
+            raw_cap = cap_match.group(1)
+            try:
+                decoded = raw_cap.encode("utf-8").decode("unicode_escape", errors="ignore")
+            except Exception:
+                decoded = raw_cap
+            decoded = html.unescape(decoded).strip()
+            if len(decoded) > len(caption):
+                caption = decoded
+
+    # 4. Fallback to embed og:description / meta description if present
+    if len(caption) < 10:
+        meta = soup.find("meta", attrs={"property": "og:description"}) or soup.find(
+            "meta", attrs={"name": "description"}
+        )
+        if meta and meta.get("content"):
+            content = html.unescape(str(meta["content"])).strip()
+            if len(content) > len(caption):
+                caption = content
+
+    # Ignore generic login wall boilerplate
+    low = caption.lower()
+    if any(marker in low for marker in ("log in to see photos", "create an account or log in", "sign up for instagram")):
+        caption = ""
+
+    return caption.strip(), author.strip()
+
+
+_WA_PREVIEW_BOILERPLATE = (
+    "log in to see photos",
+    "create an account or log in",
+    "sign up for instagram",
+    "page not found",
+    "sorry, this page isn't available",
+)
+
+
+def build_wa_preview_result(
+    url: str,
+    norm_url: str,
+    url_hash: str,
+    platform: str,
+    wa_preview: Optional[Dict[str, Any]],
+) -> Optional[FetchResult]:
+    """Build a low-confidence FetchResult from WhatsApp link preview metadata."""
+    if not isinstance(wa_preview, dict):
+        return None
+    title = str(wa_preview.get("title") or "").strip()
+    desc = str(wa_preview.get("description") or "").strip()
+    canonical = str(wa_preview.get("canonicalUrl") or "").strip()
+
+    raw_text = f"{title} {desc}".strip()
+    if len(raw_text) < 15:
+        return None
+
+    low_raw = raw_text.lower()
+    if any(marker in low_raw for marker in _WA_PREVIEW_BOILERPLATE):
+        return None
+
+    combined_parts = []
+    if title:
+        combined_parts.append(f"Judul Preview: {title}")
+    if desc:
+        combined_parts.append(f"Deskripsi Preview: {desc}")
+    if canonical:
+        combined_parts.append(f"Canonical URL: {canonical}")
+
+    combined_text = "\n".join(combined_parts).strip()
+
+    return FetchResult(
+        url=url,
+        normalized_url=norm_url,
+        url_hash=url_hash,
+        platform=platform,
+        title=title or f"{platform.title()} Preview",
+        text_content=combined_text,
+        status="success",
+        metadata={"source": "wa_preview", "low_confidence": True, "wa_preview": wa_preview},
+    )
+
 
 class SocialMediaFetcher(BaseFetcher):
     """Specialized fetcher for Social Media platforms: Instagram, TikTok, Twitter/X, YouTube."""
 
-    def __init__(self, timeout: float = 15.0) -> None:
+    def __init__(self, timeout: float = 15.0, cookies_path: Optional[Path] = None) -> None:
         self.timeout = timeout
+        self.cookies_path = cookies_path or (PROJECT_ROOT / "cookies.txt")
         self._insta = instaloader.Instaloader(
             download_pictures=False,
             download_videos=False,
@@ -28,60 +155,146 @@ class SocialMediaFetcher(BaseFetcher):
     def can_handle(self, url: str, platform: str) -> bool:
         return platform in ("instagram", "tiktok", "x", "youtube")
 
-    async def _fetch_instagram(self, url: str, norm_url: str, url_hash: str) -> Optional[FetchResult]:
-        """Fetch Instagram post caption using Instaloader, with oEmbed/Embed fallback."""
-        m = INSTA_SHORTCODE_REGEX.search(norm_url)
-        if not m:
+    def _instaloader_sync(self, shortcode: str) -> Tuple[str, str, int]:
+        post = instaloader.Post.from_shortcode(self._insta.context, shortcode)
+        caption = (post.caption or "").strip()
+        author = post.owner_username or "Instagram User"
+        likes = int(getattr(post, "likes", 0) or 0)
+        return caption, author, likes
+
+    async def _fetch_instagram_ytdlp(self, norm_url: str) -> Optional[Tuple[str, str, str, Dict[str, Any]]]:
+        """Try extracting Instagram metadata using yt-dlp --dump-json --skip-download."""
+        has_cookies = bool(self.cookies_path and self.cookies_path.exists())
+        cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--dump-json",
+            "--skip-download",
+            "--no-warnings",
+            "--no-playlist",
+        ]
+        if has_cookies:
+            cmd.extend(["--cookies", str(self.cookies_path)])
+        cmd.append(norm_url)
+
+        logger.info(f"Attempting Instagram extraction via yt-dlp (cookies={has_cookies}) for {norm_url}")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(self.timeout, 15.0))
+            if proc.returncode != 0 or not stdout:
+                err_line = stderr.decode("utf-8", errors="ignore").strip().splitlines()
+                reason = err_line[-1][:180] if err_line else f"exit_code={proc.returncode}, empty stdout"
+                logger.warning(f"yt-dlp Instagram failed for {norm_url}: {reason}")
+                return None
+
+            raw_line = stdout.decode("utf-8", errors="ignore").strip().splitlines()[0]
+            data = json.loads(raw_line)
+            description = (data.get("description") or "").strip()
+            title = (data.get("title") or "").strip()
+            author = (data.get("uploader") or data.get("channel") or "Instagram User").strip()
+            content = description or title
+            if not content:
+                logger.warning(f"yt-dlp Instagram returned empty title/description for {norm_url}")
+                return None
+            logger.info(f"yt-dlp succeeded for {norm_url} ({len(content)} chars)")
+            return title, author, content, {"source": "yt_dlp", "extractor": data.get("extractor_key", "")}
+        except asyncio.TimeoutError:
+            logger.warning(f"yt-dlp Instagram timed out for {norm_url}")
             return None
-        shortcode = m.group(1)
-
-        # 1. Try Instaloader directly (retrieves full caption and author)
-        try:
-            logger.info(f"Fetching Instagram post '{shortcode}' via Instaloader...")
-            post = instaloader.Post.from_shortcode(self._insta.context, shortcode)
-            caption = (post.caption or "").strip()
-            author = post.owner_username or "Instagram User"
-            title = f"Instagram (@{author}): {caption[:60]}..." if caption else f"Instagram Post by @{author}"
-
-            if caption:
-                logger.info(f"Instaloader successfully extracted caption for {shortcode} ({len(caption)} chars)")
-                return FetchResult(
-                    url=url,
-                    normalized_url=norm_url,
-                    url_hash=url_hash,
-                    platform="instagram",
-                    title=title,
-                    author=author,
-                    text_content=caption,
-                    status="success",
-                    metadata={"shortcode": shortcode, "likes": getattr(post, "likes", 0)}
-                )
         except Exception as e:
-            logger.warning(f"Instaloader failed for shortcode '{shortcode}': {e}")
+            logger.warning(f"yt-dlp Instagram exception for {norm_url}: {e}")
+            return None
 
-        # 2. Fallback: Parse embed captioned HTML
-        try:
-            embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                res = await client.get(embed_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-                if res.status_code == 200:
-                    text = res.text
-                    # Search caption text in embed payload
-                    cap_match = re.search(r'\\\"caption\\\":\{\\\"text\\\":\\\"(.*?)\\\"', text)
-                    if cap_match:
-                        raw_cap = cap_match.group(1).encode().decode("unicode_escape", errors="ignore")
-                        if len(raw_cap.strip()) > 10:
+    async def _fetch_instagram(
+        self,
+        url: str,
+        norm_url: str,
+        url_hash: str,
+        wa_preview: Optional[Dict[str, Any]] = None,
+    ) -> Optional[FetchResult]:
+        """Multi-layer Instagram extractor: embed -> yt-dlp -> instaloader -> wa_preview."""
+        m = INSTA_SHORTCODE_REGEX.search(norm_url)
+        shortcode = m.group(1) if m else ""
+
+        # Layer 1: Embed Page Scraper (/embed/captioned/) — no login required
+        if shortcode:
+            try:
+                embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+                logger.info(f"Fetching Instagram '{shortcode}' via embed/captioned/...")
+                async with httpx.AsyncClient(timeout=min(self.timeout, 12.0), follow_redirects=True) as client:
+                    res = await client.get(embed_url, headers=BROWSER_HEADERS)
+                    if res.status_code == 200:
+                        caption, author = parse_instagram_embed_html(res.text)
+                        if len(caption) >= 10:
+                            display_author = author or "Instagram User"
+                            logger.info(f"embed/captioned/ succeeded for '{shortcode}' ({len(caption)} chars)")
                             return FetchResult(
                                 url=url,
                                 normalized_url=norm_url,
                                 url_hash=url_hash,
                                 platform="instagram",
-                                title=f"Instagram Post: {raw_cap[:50]}...",
-                                text_content=raw_cap.strip(),
-                                status="success"
+                                title=f"Instagram (@{display_author}): {caption[:60]}...",
+                                author=display_author,
+                                text_content=caption,
+                                status="success",
+                                metadata={"source": "embed_captioned", "shortcode": shortcode},
                             )
-        except Exception as e:
-            logger.debug(f"Instagram embed fallback failed: {e}")
+                        logger.warning(f"embed/captioned/ returned no usable caption for '{shortcode}' (html_len={len(res.text)})")
+                    else:
+                        logger.warning(f"embed/captioned/ returned HTTP {res.status_code} for '{shortcode}'")
+            except Exception as e:
+                logger.warning(f"Instagram embed scraper failed for '{shortcode}': {e}")
+
+        # Layer 2: yt-dlp Extractor (with optional cookies.txt)
+        ytdlp_res = await self._fetch_instagram_ytdlp(norm_url)
+        if ytdlp_res:
+            title, author, content, meta = ytdlp_res
+            return FetchResult(
+                url=url,
+                normalized_url=norm_url,
+                url_hash=url_hash,
+                platform="instagram",
+                title=title or f"Instagram (@{author})",
+                author=author,
+                text_content=content,
+                status="success",
+                metadata=meta,
+            )
+
+        # Layer 3: Instaloader (short timeout)
+        if shortcode:
+            try:
+                logger.info(f"Fetching Instagram post '{shortcode}' via Instaloader...")
+                caption, author, likes = await asyncio.wait_for(
+                    asyncio.to_thread(self._instaloader_sync, shortcode),
+                    timeout=8.0,
+                )
+                if caption:
+                    title = f"Instagram (@{author}): {caption[:60]}..."
+                    return FetchResult(
+                        url=url,
+                        normalized_url=norm_url,
+                        url_hash=url_hash,
+                        platform="instagram",
+                        title=title,
+                        author=author,
+                        text_content=caption,
+                        status="success",
+                        metadata={"source": "instaloader", "shortcode": shortcode, "likes": likes},
+                    )
+            except Exception as e:
+                logger.warning(f"Instaloader failed for shortcode '{shortcode}': {e}")
+
+        # Layer 4: WhatsApp Link Preview Fallback (low confidence)
+        preview_result = build_wa_preview_result(url, norm_url, url_hash, "instagram", wa_preview)
+        if preview_result:
+            logger.info(f"Using WhatsApp link preview fallback for Instagram URL: {norm_url}")
+            return preview_result
 
         return None
 
@@ -193,12 +406,17 @@ class SocialMediaFetcher(BaseFetcher):
             logger.warning(f"YouTube oEmbed failed: {e}")
         return None
 
-    async def fetch(self, url: str, platform: str) -> FetchResult:
+    async def fetch(
+        self,
+        url: str,
+        platform: str,
+        wa_preview: Optional[Dict[str, Any]] = None,
+    ) -> FetchResult:
         norm_url = URLNormalizer.normalize_url(url)
         url_hash = URLNormalizer.hash_url(norm_url)
 
         if platform == "instagram":
-            result = await self._fetch_instagram(url, norm_url, url_hash)
+            result = await self._fetch_instagram(url, norm_url, url_hash, wa_preview=wa_preview)
             if result and result.is_usable:
                 return result
 

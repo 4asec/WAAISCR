@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from adapters.llm.base import LLMProvider
 from adapters.llm.gemini import GeminiProvider
 from core.logger import get_logger
@@ -25,7 +25,11 @@ class LinkCuratorService:
         self.fetcher_chain = chain or FetcherChain()
         self.repository = repository or LinkCuratorRepository()
 
-    async def process_incoming_text(self, text: str) -> Tuple[bool, str]:
+    async def process_incoming_text(
+        self,
+        text: str,
+        wa_preview: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, str]:
         """Process an incoming message.
 
         Returns:
@@ -65,8 +69,8 @@ class LinkCuratorService:
             )
             return True, reply
 
-        # Execute fetcher chain
-        fetch_result = await self.fetcher_chain.execute(target_url)
+        # Execute fetcher chain (with optional WA preview fallback)
+        fetch_result = await self.fetcher_chain.execute(target_url, wa_preview=wa_preview)
         if not fetch_result.is_usable:
             logger.warning(f"Could not extract usable content from {target_url} ({fetch_result.error_message})")
             msg = WhatsAppReplyRenderer.format_fetch_failed(
@@ -89,6 +93,13 @@ class LinkCuratorService:
                 schema=CuratedItemAnalysis,
                 system_instruction=SYSTEM_ANALYSIS_INSTRUCTION,
             )
+
+            # Cap confidence when analysis relied on sparse WhatsApp link preview metadata
+            if fetch_result.metadata.get("low_confidence"):
+                analysis.confidence = min(analysis.confidence, 0.55)
+                note = "Catatan: Dianalisis dari metadata preview WhatsApp (konten asli dibatasi platform)."
+                if note not in analysis.critical_notes:
+                    analysis.critical_notes = f"{analysis.critical_notes} {note}".strip()
 
             record, created = await self.repository.save_analysis(
                 url=fetch_result.normalized_url,

@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from fetchers.base import BaseFetcher, FetchResult
 from fetchers.normalizer import URLNormalizer
 from fetchers.public_api import PublicAPIFetcher
@@ -20,7 +20,7 @@ class FetcherChain:
         """Dynamically append a new fetcher to the chain."""
         self.fetchers.append(fetcher)
 
-    async def execute(self, raw_url: str) -> FetchResult:
+    async def execute(self, raw_url: str, wa_preview: Optional[Dict[str, Any]] = None) -> FetchResult:
         """Executes the fetcher chain stopping at the first successful extractor."""
         norm_url = URLNormalizer.normalize_url(raw_url)
         url_hash = URLNormalizer.hash_url(norm_url)
@@ -32,7 +32,10 @@ class FetcherChain:
             if fetcher.can_handle(norm_url, platform):
                 logger.info(f"Attempting fetcher #{idx+1} ({fetcher.__class__.__name__}) for [{platform}] {norm_url}")
                 try:
-                    result = await fetcher.fetch(norm_url, platform)
+                    if isinstance(fetcher, SocialMediaFetcher):
+                        result = await fetcher.fetch(norm_url, platform, wa_preview=wa_preview)
+                    else:
+                        result = await fetcher.fetch(norm_url, platform)
                     last_result = result
                     if result.is_usable:
                         logger.info(f"Fetcher #{idx+1} succeeded for {norm_url}")
