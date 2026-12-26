@@ -1,32 +1,38 @@
 from typing import Optional, Tuple
 from adapters.llm.base import LLMProvider
 from adapters.llm.gemini import GeminiProvider
-from core.config import settings
 from core.logger import get_logger
 from fetchers.chain import FetcherChain
 from fetchers.normalizer import URLNormalizer
 from modules.link_curator.prompts import SYSTEM_ANALYSIS_INSTRUCTION, build_curation_prompt
+from modules.link_curator.repository import LinkCuratorRepository
 from modules.link_curator.schemas import CuratedItemAnalysis
 from renderers.whatsapp_reply import WhatsAppReplyRenderer
 
 logger = get_logger("link_curator_service")
 
-class LinkCuratorService:
-    """Core domain service for Link Curator module."""
 
-    def __init__(self, llm: Optional[LLMProvider] = None, chain: Optional[FetcherChain] = None) -> None:
+class LinkCuratorService:
+    """Core domain service for Link Curator / WhatsApp Second Brain."""
+
+    def __init__(
+        self,
+        llm: Optional[LLMProvider] = None,
+        chain: Optional[FetcherChain] = None,
+        repository: Optional[LinkCuratorRepository] = None,
+    ) -> None:
         self.llm = llm or GeminiProvider()
         self.fetcher_chain = chain or FetcherChain()
+        self.repository = repository or LinkCuratorRepository()
 
     async def process_incoming_text(self, text: str) -> Tuple[bool, str]:
         """Process an incoming message.
-        
+
         Returns:
             (has_curated_link: bool, reply_message: str)
         """
         urls = URLNormalizer.extract_urls(text)
         if not urls:
-            # Free-form conversation / query
             logger.info("No URLs found in message; treating as free conversation/question.")
             try:
                 system_prompt = (
@@ -37,21 +43,36 @@ class LinkCuratorService:
                 return False, answer
             except Exception as e:
                 logger.error(f"Error handling free-form text with LLM: {e}")
-                return False, f"Halo! Aku Link Curator. Kirimkan tautan web, artikel, atau ketik `/bantuan` untuk melihat daftar perintah yang tersedia."
+                return (
+                    False,
+                    "Halo! Aku Link Curator. Kirimkan tautan web, artikel, atau ketik `/bantuan` untuk melihat daftar perintah yang tersedia.",
+                )
 
-        # Take primary URL
         target_url = urls[0]
-        logger.info(f"Processing URL: {target_url}")
+        norm_url = URLNormalizer.normalize_url(target_url)
+        logger.info(f"Processing URL: {norm_url}")
+
+        # Early duplicate check (saves network fetch & LLM quota)
+        existing = await self.repository.get_by_url(norm_url)
+        if existing is not None:
+            logger.info(f"URL already saved as [{existing.code}] {existing.title}")
+            reply = WhatsAppReplyRenderer.format_analysis(
+                analysis=existing.to_analysis(),
+                item_number=existing.code,
+                category_name=existing.category_name,
+                is_duplicate=True,
+                source_url=existing.url,
+            )
+            return True, reply
 
         # Execute fetcher chain
         fetch_result = await self.fetcher_chain.execute(target_url)
-
         if not fetch_result.is_usable:
             logger.warning(f"Could not extract usable content from {target_url} ({fetch_result.error_message})")
             msg = WhatsAppReplyRenderer.format_fetch_failed(
                 url=target_url,
                 platform=fetch_result.platform,
-                reason=fetch_result.error_message
+                reason=fetch_result.error_message,
             )
             return False, msg
 
@@ -61,15 +82,27 @@ class LinkCuratorService:
             prompt = build_curation_prompt(
                 url=fetch_result.normalized_url,
                 platform=fetch_result.platform,
-                text_content=fetch_result.text_content
+                text_content=fetch_result.text_content,
             )
             analysis: CuratedItemAnalysis = await self.llm.generate_structured(
                 prompt=prompt,
                 schema=CuratedItemAnalysis,
-                system_instruction=SYSTEM_ANALYSIS_INSTRUCTION
+                system_instruction=SYSTEM_ANALYSIS_INSTRUCTION,
             )
 
-            reply = WhatsAppReplyRenderer.format_analysis(analysis)
+            record, created = await self.repository.save_analysis(
+                url=fetch_result.normalized_url,
+                analysis=analysis,
+                platform=fetch_result.platform,
+            )
+
+            reply = WhatsAppReplyRenderer.format_analysis(
+                analysis=record.to_analysis(),
+                item_number=record.code,
+                category_name=record.category_name,
+                is_duplicate=not created,
+                source_url=record.url,
+            )
             return True, reply
 
         except Exception as e:

@@ -1,29 +1,34 @@
 from core.config import settings
 from core.router import CommandContext, router
 from adapters.channel.whatsapp_baileys import WhatsAppBaileysAdapter
+from modules.link_curator.repository import LinkCuratorRepository
+from renderers.whatsapp_reply import WhatsAppReplyRenderer
 
 wa_adapter = WhatsAppBaileysAdapter()
+repository = LinkCuratorRepository()
+
 
 @router.register(
     name="bantuan",
     description="Menampilkan panduan perintah yang tersedia",
     usage="/bantuan",
     module="core",
-    aliases=["help", "?", "bantu"]
+    aliases=["help", "?", "bantu"],
 )
 async def cmd_bantuan(ctx: CommandContext) -> str:
     commands = router.get_all_commands()
     lines = ["🤖 *DAFTAR PERINTAH LINK CURATOR*\n"]
-    for name, meta in sorted(commands.items()):
+    for _name, meta in sorted(commands.items()):
         lines.append(f"• `{meta.usage}` : {meta.description}")
-    lines.append("\n_Catatan: Kirim langsung tautan/link web apa saja untuk otomatis dirangkum dan dianalisis._")
+    lines.append("\n_Catatan: Kirim langsung tautan/link web apa saja untuk otomatis dirangkum dan disimpan bernomor._")
     return "\n".join(lines)
+
 
 @router.register(
     name="status",
     description="Memeriksa status gateway WhatsApp, LLM, dan sistem",
     usage="/status",
-    module="core"
+    module="core",
 )
 async def cmd_status(ctx: CommandContext) -> str:
     wa_status = await wa_adapter.get_status()
@@ -38,57 +43,121 @@ async def cmd_status(ctx: CommandContext) -> str:
     else:
         conn_text = f"⚪ Offline ({wa_status.get('error', 'Gateway tidak aktif')})"
 
+    grouped = await repository.list_all_grouped()
+    total_cats = len(grouped)
+    total_items = sum(cat.item_count for cat, _items in grouped)
+
     lines = [
         "📊 *STATUS SISTEM LINK CURATOR*",
         f"• WhatsApp Gateway: {conn_text}",
         f"• Metode Auth: `{settings.whatsapp.auth_method.upper()}`",
         f"• Model LLM: `{settings.llm.model}` (Provider: {settings.llm.provider})",
+        f"• Database: `{total_cats} kategori, {total_items} item`",
         f"• Whitelist: `{len(settings.whitelist.phone_numbers)} nomor terdaftar`",
-        f"• Environment: `{settings.app.env}`"
+        f"• Environment: `{settings.app.env}`",
     ]
     return "\n".join(lines)
 
-# Stubs for remaining commands to be fully implemented in Phase 2-5
-@router.register("daftar", "Menampilkan daftar seluruh tema dan item", "/daftar", "link_curator")
-async def cmd_daftar(ctx: CommandContext) -> str:
-    return "📚 Fitur `/daftar` tema & item sedang dipersiapkan di Fase 2."
 
-@router.register("tema", "Melihat item dalam suatu tema", "/tema <nama_atau_nomor>", "link_curator")
+@router.register(
+    name="list",
+    description="Menampilkan daftar kategori & item bernomor (atau filter 1 kategori)",
+    usage="/list [kategori]",
+    module="link_curator",
+    aliases=["daftar"],
+)
+async def cmd_list(ctx: CommandContext) -> str:
+    query = (ctx.text or "").strip()
+    if query:
+        result = await repository.list_by_category(query)
+        if not result:
+            return f"📂 Kategori `{query}` tidak ditemukan. Ketik `/list` untuk melihat semua kategori."
+        category, items = result
+        return WhatsAppReplyRenderer.format_single_category(category, items)
+
+    grouped = await repository.list_all_grouped()
+    return WhatsAppReplyRenderer.format_category_tree(grouped)
+
+
+@router.register(
+    name="tema",
+    description="Melihat seluruh item dalam satu kategori",
+    usage="/tema <nama_atau_nomor>",
+    module="link_curator",
+)
 async def cmd_tema(ctx: CommandContext) -> str:
-    return "📂 Fitur `/tema` sedang dipersiapkan di Fase 2."
+    query = (ctx.text or "").strip()
+    if not query:
+        return "⚠️ Contoh penggunaan: `/tema AI` atau `/tema 1`."
+    result = await repository.list_by_category(query)
+    if not result:
+        return f"📂 Kategori `{query}` tidak ditemukan. Ketik `/list` untuk melihat semua kategori."
+    category, items = result
+    return WhatsAppReplyRenderer.format_single_category(category, items)
 
-@router.register("item", "Melihat detail item tertentu", "/item <nomor>", "link_curator")
+
+@router.register(
+    name="item",
+    description="Melihat detail lengkap item berdasarkan nomor (contoh: 1.2)",
+    usage="/item <cat.num>",
+    module="link_curator",
+)
 async def cmd_item(ctx: CommandContext) -> str:
-    return "📄 Fitur `/item` sedang dipersiapkan di Fase 2."
+    index_arg = (ctx.text or "").strip()
+    if not index_arg:
+        return "⚠️ Contoh penggunaan: `/item 1.2`."
+    record = await repository.get_by_index(index_arg)
+    if not record:
+        return f"📄 Item `{index_arg}` tidak ditemukan. Ketik `/list` untuk memeriksa nomor yang tersedia."
+    return WhatsAppReplyRenderer.format_item_detail(record)
 
-@router.register("cari", "Mencari catatan/link berdasarkan kata kunci", "/cari <kata_kunci>", "link_curator")
-async def cmd_cari(ctx: CommandContext) -> str:
-    return "🔍 Fitur `/cari` FTS5 sedang dipersiapkan di Fase 4."
 
+@router.register(
+    name="search",
+    description="Mencari catatan/link berdasarkan kata kunci",
+    usage="/search <kata_kunci>",
+    module="link_curator",
+    aliases=["cari"],
+)
+async def cmd_search(ctx: CommandContext) -> str:
+    keyword = (ctx.text or "").strip()
+    if not keyword:
+        return "⚠️ Contoh penggunaan: `/search llm` atau `/cari nmap`."
+    results = await repository.search(keyword)
+    return WhatsAppReplyRenderer.format_search_results(keyword, results)
+
+
+# Remaining future phase commands
 @router.register("rekap", "Melihat rekap berkala", "/rekap [minggu|bulan]", "link_curator")
 async def cmd_rekap(ctx: CommandContext) -> str:
-    return "📊 Fitur `/rekap` berkala sedang dipersiapkan di Fase 4."
+    return "📊 Fitur `/rekap` berkala sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("pindah", "Memindahkan item ke tema lain", "/pindah <nomor> <tema>", "link_curator")
 async def cmd_pindah(ctx: CommandContext) -> str:
-    return "🔄 Fitur `/pindah` tema sedang dipersiapkan di Fase 2."
+    return "🔄 Fitur `/pindah` tema sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("hapus", "Menghapus item tertentu", "/hapus <nomor>", "link_curator")
 async def cmd_hapus(ctx: CommandContext) -> str:
-    return "🗑️ Fitur `/hapus` sedang dipersiapkan di Fase 2."
+    return "🗑️ Fitur `/hapus` sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("nilai", "Memberi rating & evaluasi pada item", "/nilai <nomor> <1-5> [catatan]", "link_curator")
 async def cmd_nilai(ctx: CommandContext) -> str:
-    return "⭐ Fitur `/nilai` umpan balik sedang dipersiapkan di Fase 3."
+    return "⭐ Fitur `/nilai` umpan balik sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("ya", "Menyetujui usulan pengelompokan tema", "/ya", "link_curator")
 async def cmd_ya(ctx: CommandContext) -> str:
-    return "✅ Fitur konfirmasi antrean `/ya` sedang dipersiapkan di Fase 2."
+    return "✅ Fitur konfirmasi antrean `/ya` sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("tidak", "Menolak usulan pengelompokan tema", "/tidak", "link_curator")
 async def cmd_tidak(ctx: CommandContext) -> str:
-    return "❌ Fitur konfirmasi antrean `/tidak` sedang dipersiapkan di Fase 2."
+    return "❌ Fitur konfirmasi antrean `/tidak` sedang dipersiapkan di Fase berikutnya."
+
 
 @router.register("impor", "Impor riwayat chat WhatsApp export (.txt)", "/impor", "link_curator")
 async def cmd_impor(ctx: CommandContext) -> str:
-    return "📥 Fitur `/impor` backlog chat export sedang dipersiapkan di Fase 5."
+    return "📥 Fitur `/impor` backlog chat export sedang dipersiapkan di Fase berikutnya."
