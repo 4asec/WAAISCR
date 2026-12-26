@@ -31,7 +31,7 @@ groups:
 # LLM Provider settings
 llm:
   provider: "gemini"            # "gemini" atau "ollama"
-  model: "gemini-3.5-flash-lite"
+  model: "gemini-2.5-flash"
   timeout_seconds: 45
   max_retries: 3
   rate_limit:

@@ -19,7 +19,8 @@ async_session_factory = async_sessionmaker(
 )
 
 async def init_db() -> None:
-    """Initialize database tables."""
+    """Initialize database tables (ensures domain models are registered first)."""
+    import modules.link_curator.models  # noqa: F401
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables initialized successfully.")

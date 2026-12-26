@@ -10,6 +10,62 @@ from core.logger import get_logger
 logger = get_logger("gemini_provider")
 T = TypeVar("T", bound=BaseModel)
 
+# Keys emitted by Pydantic v2 JSON Schema that Gemini v1beta responseSchema may reject
+_UNSUPPORTED_SCHEMA_KEYS = {
+    "title",
+    "default",
+    "additionalProperties",
+    "$schema",
+    "examples",
+    "$defs",
+    "definitions",
+}
+
+
+def sanitize_schema_for_gemini(node: Any, defs: Optional[Dict[str, Any]] = None) -> Any:
+    """Recursively clean Pydantic JSON Schema for Gemini v1beta responseSchema."""
+    if isinstance(node, list):
+        return [sanitize_schema_for_gemini(item, defs) for item in node]
+
+    if not isinstance(node, dict):
+        return node
+
+    local_defs = defs
+    if local_defs is None:
+        local_defs = node.get("$defs") or node.get("definitions") or {}
+
+    if "$ref" in node and isinstance(node["$ref"], str):
+        ref_name = node["$ref"].rsplit("/", 1)[-1]
+        if ref_name in local_defs:
+            return sanitize_schema_for_gemini(local_defs[ref_name], local_defs)
+
+    # Collapse simple Optional[T] represented as anyOf: [T, {"type": "null"}]
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        non_null = [
+            branch for branch in node["anyOf"]
+            if not (isinstance(branch, dict) and branch.get("type") == "null")
+        ]
+        if len(non_null) == 1:
+            cleaned = sanitize_schema_for_gemini(non_null[0], local_defs)
+            if isinstance(cleaned, dict) and "description" in node and "description" not in cleaned:
+                cleaned["description"] = node["description"]
+            return cleaned
+
+    cleaned_dict: Dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            # Preserve property names (e.g. a field literally named "title" or "default")
+            cleaned_dict["properties"] = {
+                prop_name: sanitize_schema_for_gemini(prop_schema, local_defs)
+                for prop_name, prop_schema in value.items()
+            }
+            continue
+        cleaned_dict[key] = sanitize_schema_for_gemini(value, local_defs)
+
+    return cleaned_dict
+
 class GeminiProvider(LLMProvider):
     """Google Gemini API Provider with structured JSON output and rate limiter."""
 
@@ -96,7 +152,7 @@ class GeminiProvider(LLMProvider):
         system_instruction: Optional[str] = None
     ) -> T:
         """Generate structured JSON conforming strictly to the provided Pydantic model."""
-        json_schema = schema.model_json_schema()
+        json_schema = sanitize_schema_for_gemini(schema.model_json_schema())
 
         payload: Dict[str, Any] = {
             "contents": [
