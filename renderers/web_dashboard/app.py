@@ -15,6 +15,7 @@ from modules.link_curator.service import LinkCuratorService
 from modules.reminders.service import ReminderService
 import modules.link_curator.commands  # Ensure commands are registered
 import modules.reminders.commands  # Ensure reminder commands are registered
+import modules.knowledge.commands  # Ensure knowledge commands are registered
 
 logger = get_logger("fastapi_app")
 

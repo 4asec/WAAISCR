@@ -5,6 +5,7 @@ from core.logger import get_logger
 from fetchers.chain import FetcherChain
 from fetchers.normalizer import URLNormalizer
 from modules.link_curator.prompts import SYSTEM_ANALYSIS_INSTRUCTION, build_curation_prompt
+from modules.knowledge.service import KnowledgeService
 from modules.link_curator.repository import LinkCuratorRepository
 from modules.link_curator.schemas import CuratedItemAnalysis
 from modules.reminders.service import ReminderService, has_reminder_keyword
@@ -22,11 +23,16 @@ class LinkCuratorService:
         chain: Optional[FetcherChain] = None,
         repository: Optional[LinkCuratorRepository] = None,
         reminder_service: Optional[ReminderService] = None,
+        knowledge_service: Optional[KnowledgeService] = None,
     ) -> None:
         self.llm = llm or GeminiProvider()
         self.fetcher_chain = chain or FetcherChain()
         self.repository = repository or LinkCuratorRepository()
         self.reminder_service = reminder_service or ReminderService(llm=self.llm)
+        self.knowledge_service = knowledge_service or KnowledgeService(
+            settings_repo=self.reminder_service.repository,
+            llm=self.llm,
+        )
 
     async def process_incoming_text(
         self,
@@ -48,6 +54,18 @@ class LinkCuratorService:
                 )
                 if handled and rem_reply:
                     return False, rem_reply
+
+            # Auto-route to per-semester local knowledge base if user mentions a subject name
+            try:
+                active_sem = await self.knowledge_service.settings_repo.get_active_semester()
+                explicit_sem = self.knowledge_service._detect_explicit_semester(text)
+                lookup_sem = explicit_sem or active_sem
+                if self.knowledge_service.detect_subject_in_text(text, lookup_sem):
+                    logger.info(f"Auto-routing message to knowledge base ({lookup_sem})")
+                    kb_reply = await self.knowledge_service.answer_question(text)
+                    return False, kb_reply
+            except Exception as e:
+                logger.warning(f"Knowledge auto-route skipped ({type(e).__name__}): {e}")
 
             logger.info("No URLs found in message; treating as free conversation/question.")
             try:

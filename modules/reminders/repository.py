@@ -108,6 +108,35 @@ class ReminderRepository:
             await session.commit()
             return clean
 
+    async def get_active_semester(self) -> str:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(PlannerSetting).where(PlannerSetting.key == "active_semester")
+                )
+            ).scalar_one_or_none()
+            if not row or not row.value.strip():
+                return "sem1"
+            return row.value.strip().lower()
+
+    async def set_active_semester(self, semester: str) -> str:
+        clean = (semester or "").strip().lower()
+        if not clean or not clean.isalnum() or len(clean) > 16:
+            raise ValueError(f"Nama semester tidak valid: '{semester}'. Contoh: 'sem1' atau 'sem2'.")
+
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(PlannerSetting).where(PlannerSetting.key == "active_semester")
+                )
+            ).scalar_one_or_none()
+            if row:
+                row.value = clean
+            else:
+                session.add(PlannerSetting(key="active_semester", value=clean))
+            await session.commit()
+            return clean
+
     async def create(
         self,
         target_jid: str,

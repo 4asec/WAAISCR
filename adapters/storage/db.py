@@ -36,11 +36,17 @@ async def init_db() -> None:
             )
             logger.info("Migrated reminders table: added 'profile' column (default='all').")
 
-        # Seed default active_mode='liburan' if not yet set
+        # Seed default planner_settings ('active_mode' & 'active_semester') if not yet set
         await conn.execute(
             text(
                 "INSERT OR IGNORE INTO planner_settings (key, value) "
                 "VALUES ('active_mode', 'liburan')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO planner_settings (key, value) "
+                "VALUES ('active_semester', 'sem1')"
             )
         )
     logger.info("Database tables initialized successfully.")
