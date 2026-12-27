@@ -7,6 +7,7 @@ from fetchers.normalizer import URLNormalizer
 from modules.link_curator.prompts import SYSTEM_ANALYSIS_INSTRUCTION, build_curation_prompt
 from modules.link_curator.repository import LinkCuratorRepository
 from modules.link_curator.schemas import CuratedItemAnalysis
+from modules.reminders.service import ReminderService, has_reminder_keyword
 from renderers.whatsapp_reply import WhatsAppReplyRenderer
 
 logger = get_logger("link_curator_service")
@@ -20,15 +21,18 @@ class LinkCuratorService:
         llm: Optional[LLMProvider] = None,
         chain: Optional[FetcherChain] = None,
         repository: Optional[LinkCuratorRepository] = None,
+        reminder_service: Optional[ReminderService] = None,
     ) -> None:
         self.llm = llm or GeminiProvider()
         self.fetcher_chain = chain or FetcherChain()
         self.repository = repository or LinkCuratorRepository()
+        self.reminder_service = reminder_service or ReminderService(llm=self.llm)
 
     async def process_incoming_text(
         self,
         text: str,
         wa_preview: Optional[Dict[str, Any]] = None,
+        target_jid: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """Process an incoming message.
 
@@ -37,6 +41,14 @@ class LinkCuratorService:
         """
         urls = URLNormalizer.extract_urls(text)
         if not urls:
+            # Natural-language reminder detection (Jarvis Mode)
+            if target_jid and has_reminder_keyword(text):
+                handled, rem_reply = await self.reminder_service.create_from_text(
+                    text=text, target_jid=target_jid
+                )
+                if handled and rem_reply:
+                    return False, rem_reply
+
             logger.info("No URLs found in message; treating as free conversation/question.")
             try:
                 system_prompt = (

@@ -10,21 +10,49 @@ from core.config import settings
 from core.logger import get_logger
 from core.router import CommandContext, router
 from core.security import SecurityGuard
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from modules.link_curator.service import LinkCuratorService
+from modules.reminders.service import ReminderService
 import modules.link_curator.commands  # Ensure commands are registered
+import modules.reminders.commands  # Ensure reminder commands are registered
 
 logger = get_logger("fastapi_app")
 
 wa_adapter = WhatsAppBaileysAdapter()
 curator_service = LinkCuratorService()
+reminder_service = ReminderService()
+
+
+async def _check_due_reminders_job() -> None:
+    try:
+        sent = await reminder_service.process_due_reminders(wa_adapter.send_message)
+        if sent:
+            logger.info(f"Scheduler dispatched {sent} due reminder(s).")
+    except Exception as e:
+        logger.warning(f"Reminder scheduler tick error: {type(e).__name__}: {e}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Initializing Link Curator core services...")
     await init_db()
-    yield
-    logger.info("Shutting down Link Curator services...")
-    await wa_adapter.close()
+    scheduler = AsyncIOScheduler(timezone="Asia/Jakarta")
+    scheduler.add_job(
+        _check_due_reminders_job,
+        trigger="interval",
+        seconds=30,
+        id="due_reminders_check",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info("APScheduler started (timezone=Asia/Jakarta, interval=30s).")
+    try:
+        yield
+    finally:
+        logger.info("Shutting down Link Curator services...")
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+        await wa_adapter.close()
 
 app = FastAPI(
     title=settings.app.name,
@@ -105,7 +133,11 @@ async def handle_incoming_message_task(data: Dict[str, Any]) -> None:
             )
         else:
             logger.info("wa_preview: absent")
-        has_curated, reply = await curator_service.process_incoming_text(text, wa_preview=wa_preview)
+        has_curated, reply = await curator_service.process_incoming_text(
+            text,
+            wa_preview=wa_preview,
+            target_jid=target_reply_jid,
+        )
 
         # 5. Send result
         await wa_adapter.send_message(to=target_reply_jid, text=reply)

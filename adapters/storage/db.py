@@ -19,10 +19,30 @@ async_session_factory = async_sessionmaker(
 )
 
 async def init_db() -> None:
-    """Initialize database tables (ensures domain models are registered first)."""
+    """Initialize database tables and apply safe incremental SQLite migrations."""
     import modules.link_curator.models  # noqa: F401
+    import modules.reminders.models  # noqa: F401
+    from sqlalchemy import text
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+        # Safe migration: add 'profile' column to existing reminders table if missing
+        cols_res = await conn.execute(text("PRAGMA table_info(reminders)"))
+        col_names = {row[1] for row in cols_res.fetchall()}
+        if "profile" not in col_names:
+            await conn.execute(
+                text("ALTER TABLE reminders ADD COLUMN profile VARCHAR(24) NOT NULL DEFAULT 'all'")
+            )
+            logger.info("Migrated reminders table: added 'profile' column (default='all').")
+
+        # Seed default active_mode='liburan' if not yet set
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO planner_settings (key, value) "
+                "VALUES ('active_mode', 'liburan')"
+            )
+        )
     logger.info("Database tables initialized successfully.")
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
