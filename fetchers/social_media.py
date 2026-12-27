@@ -2,6 +2,7 @@ import asyncio
 import html
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -162,17 +163,31 @@ class SocialMediaFetcher(BaseFetcher):
         likes = int(getattr(post, "likes", 0) or 0)
         return caption, author, likes
 
+    def _run_ytdlp_sync(self, cmd: list, timeout_s: float) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
     async def _fetch_instagram_ytdlp(self, norm_url: str) -> Optional[Tuple[str, str, str, Dict[str, Any]]]:
-        """Try extracting Instagram metadata using yt-dlp --dump-json --skip-download."""
+        """Try extracting Instagram metadata using yt-dlp --dump-json --skip-download.
+
+        Uses subprocess.run inside asyncio.to_thread so it works reliably on Windows
+        even when Uvicorn runs on SelectorEventLoop (where create_subprocess_exec
+        raises NotImplementedError with an empty message).
+        """
         has_cookies = bool(self.cookies_path and self.cookies_path.exists())
         cmd = [
             sys.executable,
             "-m",
             "yt_dlp",
-            "--dump-json",
+            "--dump-single-json",
             "--skip-download",
             "--no-warnings",
-            "--no-playlist",
+            "--ignore-no-formats-error",
+            "--ignore-errors",
         ]
         if has_cookies:
             cmd.extend(["--cookies", str(self.cookies_path)])
@@ -180,34 +195,42 @@ class SocialMediaFetcher(BaseFetcher):
 
         logger.info(f"Attempting Instagram extraction via yt-dlp (cookies={has_cookies}) for {norm_url}")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(self.timeout, 15.0))
-            if proc.returncode != 0 or not stdout:
-                err_line = stderr.decode("utf-8", errors="ignore").strip().splitlines()
-                reason = err_line[-1][:180] if err_line else f"exit_code={proc.returncode}, empty stdout"
+            proc = await asyncio.to_thread(self._run_ytdlp_sync, cmd, min(self.timeout, 20.0))
+            raw_out = (proc.stdout or b"").decode("utf-8-sig", errors="ignore").strip()
+            raw_lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip().startswith("{")]
+
+            if not raw_lines:
+                err_lines = (proc.stderr or b"").decode("utf-8", errors="ignore").strip().splitlines()
+                reason = err_lines[-1][:220] if err_lines else f"exit_code={proc.returncode}, empty stdout"
                 logger.warning(f"yt-dlp Instagram failed for {norm_url}: {reason}")
                 return None
 
-            raw_line = stdout.decode("utf-8", errors="ignore").strip().splitlines()[0]
-            data = json.loads(raw_line)
-            description = (data.get("description") or "").strip()
-            title = (data.get("title") or "").strip()
-            author = (data.get("uploader") or data.get("channel") or "Instagram User").strip()
-            content = description or title
-            if not content:
-                logger.warning(f"yt-dlp Instagram returned empty title/description for {norm_url}")
+            # Pick the first JSON entry with usable description/title (handles multi-slide carousels)
+            chosen = None
+            for ln in raw_lines:
+                try:
+                    parsed = json.loads(ln)
+                    if (parsed.get("description") or "").strip() or (parsed.get("title") or "").strip():
+                        chosen = parsed
+                        break
+                except ValueError:
+                    continue
+
+            if not chosen:
+                logger.warning(f"yt-dlp Instagram returned JSON without title/description for {norm_url}")
                 return None
+
+            description = (chosen.get("description") or "").strip()
+            title = (chosen.get("title") or "").strip()
+            author = (chosen.get("uploader") or chosen.get("channel") or "Instagram User").strip()
+            content = description or title
             logger.info(f"yt-dlp succeeded for {norm_url} ({len(content)} chars)")
-            return title, author, content, {"source": "yt_dlp", "extractor": data.get("extractor_key", "")}
-        except asyncio.TimeoutError:
+            return title, author, content, {"source": "yt_dlp", "extractor": chosen.get("extractor_key", "")}
+        except subprocess.TimeoutExpired:
             logger.warning(f"yt-dlp Instagram timed out for {norm_url}")
             return None
         except Exception as e:
-            logger.warning(f"yt-dlp Instagram exception for {norm_url}: {e}")
+            logger.warning(f"yt-dlp Instagram exception for {norm_url}: {type(e).__name__}: {repr(e)}")
             return None
 
     async def _fetch_instagram(
