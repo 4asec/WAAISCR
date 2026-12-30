@@ -1,7 +1,7 @@
 from core.config import settings
 from core.router import CommandContext, router
 from adapters.channel.whatsapp_baileys import WhatsAppBaileysAdapter
-from modules.link_curator.repository import LinkCuratorRepository
+from modules.link_curator.repository import LinkCuratorRepository, parse_item_index
 from renderers.whatsapp_reply import WhatsAppReplyRenderer
 
 wa_adapter = WhatsAppBaileysAdapter()
@@ -127,20 +127,56 @@ async def cmd_search(ctx: CommandContext) -> str:
     return WhatsAppReplyRenderer.format_search_results(keyword, results)
 
 
-# Remaining future phase commands
-@router.register("rekap", "Melihat rekap berkala", "/rekap [minggu|bulan]", "link_curator")
+@router.register(
+    name="rekap",
+    description="Melihat rekap jumlah link tersimpan per kategori",
+    usage="/rekap [hari]",
+    module="link_curator",
+)
 async def cmd_rekap(ctx: CommandContext) -> str:
-    return "📊 Fitur `/rekap` berkala sedang dipersiapkan di Fase berikutnya."
+    raw = (ctx.text or "").strip()
+    days = 7
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            return "⚠️ Contoh penggunaan: `/rekap` (7 hari) atau `/rekap 30`."
+        days = int(raw)
+    total, entries = await repository.recap_by_days(days)
+    return WhatsAppReplyRenderer.format_recap(days, total, entries)
 
 
-@router.register("pindah", "Memindahkan item ke tema lain", "/pindah <nomor> <tema>", "link_curator")
+@router.register(
+    name="pindah",
+    description="Memindahkan item ke tema lain dengan nomor baru otomatis",
+    usage="/pindah <nomor> <tema_tujuan>",
+    module="link_curator",
+)
 async def cmd_pindah(ctx: CommandContext) -> str:
-    return "🔄 Fitur `/pindah` tema sedang dipersiapkan di Fase berikutnya."
+    raw = (ctx.text or "").strip()
+    parts = raw.split(None, 1)
+    if len(parts) < 2 or not parse_item_index(parts[0]) or not parts[1].strip():
+        return "⚠️ Contoh penggunaan: `/pindah 1.2 AI Engineering`."
+    old_index, target_theme = parts[0], parts[1].strip()
+    result = await repository.move_item(old_index, target_theme)
+    if not result:
+        return f"📄 Item `{old_index}` tidak ditemukan. Ketik `/list` untuk memeriksa nomor yang tersedia."
+    old_record, new_record = result
+    return WhatsAppReplyRenderer.format_moved(old_record, new_record)
 
 
-@router.register("hapus", "Menghapus item tertentu", "/hapus <nomor>", "link_curator")
+@router.register(
+    name="hapus",
+    description="Menghapus item berdasarkan nomor indeks",
+    usage="/hapus <nomor>",
+    module="link_curator",
+)
 async def cmd_hapus(ctx: CommandContext) -> str:
-    return "🗑️ Fitur `/hapus` sedang dipersiapkan di Fase berikutnya."
+    raw = (ctx.text or "").strip()
+    if not raw or not parse_item_index(raw):
+        return "⚠️ Contoh penggunaan: `/hapus 1.2`."
+    deleted = await repository.delete_by_index(raw)
+    if not deleted:
+        return f"📄 Item `{raw}` tidak ditemukan. Ketik `/list` untuk memeriksa nomor yang tersedia."
+    return WhatsAppReplyRenderer.format_deleted(deleted)
 
 
 @router.register("nilai", "Memberi rating & evaluasi pada item", "/nilai <nomor> <1-5> [catatan]", "link_curator")

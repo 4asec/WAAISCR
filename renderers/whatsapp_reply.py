@@ -1,6 +1,6 @@
 from typing import List, Optional, Tuple
 from core.config import settings
-from modules.link_curator.repository import CategorySummary, StoredCuratedItem
+from modules.link_curator.repository import CategorySummary, RecapCategoryEntry, StoredCuratedItem
 from modules.link_curator.schemas import CuratedItemAnalysis
 
 
@@ -147,6 +147,51 @@ class WhatsAppReplyRenderer:
             is_duplicate=False,
             source_url=record.url,
         )
+
+    @staticmethod
+    def format_deleted(record: StoredCuratedItem) -> str:
+        url_short = record.url if len(record.url) <= 80 else record.url[:77] + "..."
+        return (
+            f"🗑️ *Item [{record.code}] dihapus*\n"
+            f"• Kategori: {record.category_name}\n"
+            f"• Judul: *{record.title}*\n"
+            f"• URL: `{url_short}`"
+        )
+
+    @staticmethod
+    def format_moved(
+        old_record: StoredCuratedItem, new_record: StoredCuratedItem
+    ) -> str:
+        if old_record.category_id == new_record.category_id:
+            return (
+                f"ℹ️ Item *[{old_record.code}] {old_record.title}* "
+                f"sudah berada di tema *{new_record.category_name}*."
+            )
+        return (
+            f"🔄 *Item dipindahkan*\n"
+            f"• Judul: *{new_record.title}*\n"
+            f"• Nomor: `[{old_record.code}]` → `[{new_record.code}]`\n"
+            f"• Tema: {old_record.category_name} → *{new_record.category_name}*"
+        )
+
+    @staticmethod
+    def format_recap(
+        days: int, total: int, entries: List[RecapCategoryEntry]
+    ) -> str:
+        if total == 0 or not entries:
+            return (
+                f"📊 *REKAP {days} HARI TERAKHIR*\n\n"
+                f"Belum ada link yang disimpan dalam {days} hari terakhir."
+            )
+
+        lines = [
+            f"📊 *REKAP {days} HARI TERAKHIR*",
+            f"Total tersimpan: *{total} link*\n",
+        ]
+        for entry in entries:
+            lines.append(f"• {entry.seq_num}.) *{entry.name}* — {entry.count} link")
+        lines.append("\n_Tip: `/list` untuk lihat semua atau `/rekap 30` untuk rentang lain._")
+        return "\n".join(lines)
 
     @staticmethod
     def format_fetch_failed(url: str, platform: str, reason: Optional[str] = None) -> str:

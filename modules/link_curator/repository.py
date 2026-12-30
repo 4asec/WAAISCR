@@ -1,8 +1,8 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
-from typing import List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -20,6 +20,26 @@ class CategorySummary:
     seq_num: int
     name: str
     item_count: int = 0
+
+
+@dataclass(frozen=True)
+class RecapCategoryEntry:
+    seq_num: int
+    name: str
+    count: int
+
+
+def parse_item_index(raw_index: str) -> Optional[Tuple[int, int]]:
+    """Parse hierarchical item code such as '1.2' or '[1.2]' into (cat_seq_num, item_cat_seq)."""
+    cleaned = (raw_index or "").strip().strip("[]()")
+    match = re.fullmatch(r"(\d+)\s*[.\-:/]\s*(\d+)", cleaned)
+    if not match:
+        return None
+    cat_seq_num = int(match.group(1))
+    item_cat_seq = int(match.group(2))
+    if cat_seq_num < 1 or item_cat_seq < 1:
+        return None
+    return cat_seq_num, item_cat_seq
 
 
 @dataclass(frozen=True)
@@ -282,13 +302,10 @@ class LinkCuratorRepository:
 
     async def get_by_index(self, raw_index: str) -> Optional[StoredCuratedItem]:
         """Lookup item by hierarchical code such as '1.2' or '[1.2]'."""
-        cleaned = (raw_index or "").strip().strip("[]()")
-        match = re.fullmatch(r"(\d+)\s*[.\-:/]\s*(\d+)", cleaned)
-        if not match:
+        parsed = parse_item_index(raw_index)
+        if not parsed:
             return None
-
-        cat_seq_num = int(match.group(1))
-        item_cat_seq = int(match.group(2))
+        cat_seq_num, item_cat_seq = parsed
 
         async with self._session_factory() as session:
             stmt = (
@@ -301,6 +318,107 @@ class LinkCuratorRepository:
             if not item or not item.category:
                 return None
             return _to_record(item, item.category)
+
+    async def delete_by_index(self, raw_index: str) -> Optional[StoredCuratedItem]:
+        """Delete an item by hierarchical code (e.g. '1.2') without renumbering others."""
+        parsed = parse_item_index(raw_index)
+        if not parsed:
+            return None
+        cat_seq_num, item_cat_seq = parsed
+
+        async with self._session_factory() as session:
+            stmt = (
+                select(CuratedItem)
+                .join(Category, CuratedItem.category_id == Category.id)
+                .options(selectinload(CuratedItem.category))
+                .where(Category.seq_num == cat_seq_num, CuratedItem.cat_seq == item_cat_seq)
+            )
+            item = (await session.execute(stmt)).scalar_one_or_none()
+            if not item or not item.category:
+                return None
+            snapshot = _to_record(item, item.category)
+            await session.delete(item)
+            await session.commit()
+            return snapshot
+
+    async def move_item(
+        self, raw_index: str, target_theme: str
+    ) -> Optional[Tuple[StoredCuratedItem, StoredCuratedItem]]:
+        """Move an item to target theme (creating category if needed) with new auto-number.
+
+        Returns:
+            (old_record, new_record) or None if source item does not exist.
+        """
+        parsed = parse_item_index(raw_index)
+        if not parsed:
+            return None
+        cat_seq_num, item_cat_seq = parsed
+
+        async with self._session_factory() as session:
+            stmt = (
+                select(CuratedItem)
+                .join(Category, CuratedItem.category_id == Category.id)
+                .options(selectinload(CuratedItem.category))
+                .where(Category.seq_num == cat_seq_num, CuratedItem.cat_seq == item_cat_seq)
+            )
+            item = (await session.execute(stmt)).scalar_one_or_none()
+            if not item or not item.category:
+                return None
+
+            old_record = _to_record(item, item.category)
+            target_cat = await self._get_or_create_category(session, target_theme)
+            if target_cat.id == item.category_id:
+                return old_record, old_record
+
+            max_cat_seq = (
+                await session.execute(
+                    select(func.max(CuratedItem.cat_seq)).where(
+                        CuratedItem.category_id == target_cat.id
+                    )
+                )
+            ).scalar() or 0
+
+            item.category_id = target_cat.id
+            item.cat_seq = int(max_cat_seq) + 1
+            await session.commit()
+            await session.refresh(item)
+            return old_record, _to_record(item, target_cat)
+
+    async def recap_by_days(self, days: int = 7) -> Tuple[int, List[RecapCategoryEntry]]:
+        """Count curated items saved within the last `days` days, grouped by category."""
+        safe_days = max(1, min(3650, int(days)))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=safe_days)
+
+        async with self._session_factory() as session:
+            stmt = (
+                select(CuratedItem)
+                .join(Category, CuratedItem.category_id == Category.id)
+                .options(selectinload(CuratedItem.category))
+                .order_by(Category.seq_num.asc(), CuratedItem.cat_seq.asc())
+            )
+            items = (await session.execute(stmt)).scalars().all()
+
+            counts: Dict[int, RecapCategoryEntry] = {}
+            total = 0
+            for item in items:
+                if not item.category or not item.created_at:
+                    continue
+                created = item.created_at
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                if created < cutoff:
+                    continue
+                total += 1
+                cat = item.category
+                prev = counts.get(cat.seq_num)
+                counts[cat.seq_num] = RecapCategoryEntry(
+                    seq_num=cat.seq_num,
+                    name=cat.name,
+                    count=(prev.count + 1) if prev else 1,
+                )
+
+            entries = [counts[k] for k in sorted(counts.keys())]
+            return total, entries
 
     async def search(self, keyword: str, limit: int = 15) -> List[StoredCuratedItem]:
         """Case-insensitive search across title, summary, notes, URL, and category name."""
